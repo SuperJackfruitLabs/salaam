@@ -22,7 +22,9 @@ interface Verdict {
 interface Module {
   APP_JOBS: string[];
   JOBS: string[];
-  aggregate: (needs: unknown, event: string) => Verdict;
+  GITHUB_ONLY_JOBS: string[];
+  aggregate: (needs: unknown, event: string, host?: string) => Verdict;
+  hostOf: (serverUrl: string | undefined) => string;
   classify: (paths: string[]) => Plan;
   gitIn: (cwd: string) => Git;
   isDocsPath: (path: string) => boolean;
@@ -31,7 +33,17 @@ interface Module {
 
 const SCRIPT = join(ROOT, 'scripts/ci-docs-only.mjs');
 const loaded: Module = await import(pathToFileURL(SCRIPT).href);
-const { APP_JOBS, JOBS, aggregate, classify, gitIn, isDocsPath, planFor } = loaded;
+const {
+  APP_JOBS,
+  JOBS,
+  GITHUB_ONLY_JOBS,
+  aggregate,
+  classify,
+  gitIn,
+  hostOf,
+  isDocsPath,
+  planFor,
+} = loaded;
 
 const SHA_A = 'a'.repeat(40);
 const SHA_B = 'b'.repeat(40);
@@ -260,17 +272,18 @@ const PLANS = {
 const want = (on: boolean) => (on ? 'success' : 'skipped');
 
 /** The jobs' own `if`s, written out independently of the script. */
-function expected(outputs: Outputs): Record<string, string> {
+function expected(outputs: Outputs, host = 'github'): Record<string, string> {
   const app = outputs.app === 'true';
+  const github = host === 'github';
   return {
     'package-build': want(app),
-    'package-install': want(app),
-    'execution-boundary': want(app),
+    'package-install': want(app && github),
+    'execution-boundary': want(app && github),
     'a2a-peer-interop': want(app),
     service: want(app),
     'tool-user': want(app),
     stress: want(app && outputs.profile === 'full'),
-    'ci-gate': want(app),
+    'ci-gate': want(app && github),
     sites: want(outputs.sites === 'true'),
     'docs-checks': want(outputs.docs_only === 'true'),
   };
@@ -282,29 +295,58 @@ describe('aggregate truth table', () => {
     expect(APP_JOBS).not.toContain('sites');
   });
 
-  for (const event of ['pull_request', 'push']) {
-    for (const [name, outputs] of Object.entries(PLANS)) {
-      const valid = !(name === 'docsOnly' && event !== 'pull_request');
-      test(`${event} ${name}: the planned graph ${valid ? 'passes' : 'fails'}`, () => {
-        expect(aggregate(needsFor('success', outputs, expected(outputs)), event).ok).toBe(valid);
-      });
-      test(`${event} ${name}: a plan job that did not succeed fails`, () => {
-        for (const result of RESULTS.filter((r) => r !== 'success'))
-          expect(aggregate(needsFor(result, outputs, expected(outputs)), event).ok).toBe(false);
-      });
-      test(`${event} ${name}: every other result for every job fails`, () => {
-        const wanted = expected(outputs);
-        for (const job of JOBS)
-          for (const result of RESULTS.filter((r) => r !== wanted[job])) {
-            const { ok } = aggregate(
-              needsFor('success', outputs, { ...wanted, [job]: result }),
-              event,
-            );
-            expect({ job, result, ok }).toEqual({ job, result, ok: false });
-          }
-      });
+  for (const host of ['github', 'forge'])
+    for (const event of ['pull_request', 'push']) {
+      for (const [name, outputs] of Object.entries(PLANS)) {
+        const valid =
+          !(name === 'docsOnly' && event !== 'pull_request') &&
+          !(host === 'forge' && event !== 'pull_request');
+        test(`${host} ${event} ${name}: the planned graph ${valid ? 'passes' : 'fails'}`, () => {
+          expect(
+            aggregate(needsFor('success', outputs, expected(outputs, host)), event, host).ok,
+          ).toBe(valid);
+        });
+        test(`${host} ${event} ${name}: a plan job that did not succeed fails`, () => {
+          for (const result of RESULTS.filter((r) => r !== 'success'))
+            expect(
+              aggregate(needsFor(result, outputs, expected(outputs, host)), event, host).ok,
+            ).toBe(false);
+        });
+        test(`${host} ${event} ${name}: every other result for every job fails`, () => {
+          const wanted = expected(outputs, host);
+          for (const job of JOBS)
+            for (const result of RESULTS.filter((r) => r !== wanted[job])) {
+              const { ok } = aggregate(
+                needsFor('success', outputs, { ...wanted, [job]: result }),
+                event,
+                host,
+              );
+              expect({ job, result, ok }).toEqual({ job, result, ok: false });
+            }
+        });
+      }
     }
-  }
+
+  test('the forge skips exactly the jobs that need macOS, Docker or artifacts', () => {
+    expect(new Set(GITHUB_ONLY_JOBS)).toEqual(
+      new Set(['package-install', 'execution-boundary', 'ci-gate']),
+    );
+    // A pull request on GitHub still has to run them: the GitHub graph is never the forge's.
+    const forge = needsFor('success', PLANS.quick, expected(PLANS.quick, 'forge'));
+    expect(aggregate(forge, 'pull_request', 'forge').ok).toBe(true);
+    expect(aggregate(forge, 'pull_request', 'github')).toEqual({
+      ok: false,
+      reason: 'package-install is skipped, the plan expects success',
+    });
+    expect(aggregate(forge, 'pull_request').ok).toBe(false);
+  });
+
+  test('the host comes from the server URL, and anything unclear judges as GitHub', () => {
+    expect(hostOf('https://github.com')).toBe('github');
+    expect(hostOf(undefined)).toBe('github');
+    expect(hostOf('')).toBe('github');
+    expect(hostOf('https://forge.example')).toBe('forge');
+  });
 
   test('a known failing docs fixture fails the docs-only run', () => {
     for (const job of ['sites', 'docs-checks'])
@@ -357,6 +399,17 @@ describe('the CLI', () => {
       }).status,
     ).toBe(1);
     expect(cli(['aggregate'], { EVENT: 'push', NEEDS: 'not json' }).status).toBe(1);
+  });
+
+  test('aggregate judges by SERVER_URL', () => {
+    const NEEDS = JSON.stringify(needsFor('success', PLANS.quick, expected(PLANS.quick, 'forge')));
+    const forge = 'https://forge.example';
+    expect(cli(['aggregate'], { EVENT: 'pull_request', NEEDS, SERVER_URL: forge }).status).toBe(0);
+    expect(cli(['aggregate'], { EVENT: 'push', NEEDS, SERVER_URL: forge }).status).toBe(1);
+    expect(
+      cli(['aggregate'], { EVENT: 'pull_request', NEEDS, SERVER_URL: 'https://github.com' }).status,
+    ).toBe(1);
+    expect(cli(['aggregate'], { EVENT: 'pull_request', NEEDS }).status).toBe(1);
   });
 
   test('plan writes docs_only=false for a push, to GITHUB_OUTPUT', () => {
@@ -485,7 +538,7 @@ describe('the workflow keeps its contract', () => {
     expect(job('sites')).toContain("    needs: plan\n    if: needs.plan.outputs.sites == 'true'\n");
     expect(job('sites')).toContain('      - run: npm run sites:build\n');
     expect(job('ci-gate')).toContain(
-      "    if: always() && !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.app == 'true')\n",
+      "    if: github.server_url == 'https://github.com' && always() && !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.app == 'true')\n",
     );
     expect(job('docs-checks')).toContain(
       "    needs: plan\n    if: needs.plan.outputs.docs_only == 'true'\n",
@@ -496,8 +549,34 @@ describe('the workflow keeps its contract', () => {
     );
     const acceptance = readFileSync(join(ROOT, 'scripts/acceptance.mjs'), 'utf8');
     expect(acceptance).toContain("await execute('format', 'npm', ['run', 'format:check']);");
-    expect(job('check')).toContain('    if: ${{ !cancelled() }}\n');
+    expect(job('check')).toContain(
+      "    if: ${{ !cancelled() && (github.server_url == 'https://github.com' || github.event_name == 'pull_request') }}\n",
+    );
+    expect(job('check')).toContain('          SERVER_URL: ${{ github.server_url }}\n');
     for (const name of ['plan', ...JOBS]) expect(job('check')).toContain(`        ${name},\n`);
+  });
+
+  test('on the forge only pull requests run, and the GitHub-only jobs are gated to GitHub', () => {
+    expect(job('plan')).toContain(
+      "    if: github.server_url == 'https://github.com' || github.event_name == 'pull_request'\n",
+    );
+    for (const name of GITHUB_ONLY_JOBS.filter((n) => n !== 'ci-gate'))
+      expect(job(name)).toMatch(/\n {4}if: github\.server_url == 'https:\/\/github\.com'\n/);
+    // No artifact is uploaded or downloaded on the forge, which has no artifact store.
+    for (const name of JOBS.filter((n) => !GITHUB_ONLY_JOBS.includes(n) && n !== 'stress')) {
+      const body = job(name);
+      const uploads = body.split('uses: actions/upload-artifact@').length - 1;
+      const gated =
+        body.match(
+          /if: (always\(\) && )?github\.server_url == 'https:\/\/github\.com'\n\s+uses: actions\/upload-artifact@|uses: actions\/upload-artifact@[^\n]*\n\s+if: (always\(\) && )?github\.server_url == 'https:\/\/github\.com'\n/g,
+        )?.length ?? 0;
+      expect({ name, uploads, gated }).toEqual({ name, uploads, gated: uploads });
+      expect(body).not.toContain('actions/download-artifact@');
+    }
+    expect(job('package-build')).toContain(
+      "        if: github.server_url != 'https://github.com'\n        run: node scripts/package-smoke.mjs",
+    );
+    expect(ci).not.toContain('dorny/paths-filter');
   });
 
   test('the deploys and attestation are untouched: push to main only', () => {

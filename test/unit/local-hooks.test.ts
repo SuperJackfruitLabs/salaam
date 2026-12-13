@@ -57,8 +57,18 @@ test('a hook reads its JSON on stdin and runs in the workspace under the host sa
 });
 
 test('under the sandbox a hook cannot write outside the workspace', async () => {
-  // Every host runs a real assertion: with no usable sandbox a hook is refused instead (below).
-  expect(platform.kind).not.toBe('none');
+  // Every host runs a real assertion. A host with no usable sandbox (a Linux CI container without
+  // bubblewrap, where SALAAM_REQUIRE_BWRAP is unset) proves that is what it is, as the other
+  // sandbox proofs do; there a hook is refused instead (below). macOS always has one.
+  const host = {
+    sandbox: platform.kind,
+    darwin: process.platform === 'darwin',
+    required: process.env.SALAAM_REQUIRE_BWRAP === '1',
+    bwrap: platform.bwrap,
+  };
+  const allowedWithout = !host.darwin && !host.required && host.bwrap === null;
+  expect({ ...host, ok: host.sandbox !== 'none' || allowedWithout }).toMatchObject({ ok: true });
+  if (host.sandbox === 'none') return;
   const f = setup(platform);
   const outside = realpathSync(mkdtempSync('/tmp/sal-hook-out-'));
   try {

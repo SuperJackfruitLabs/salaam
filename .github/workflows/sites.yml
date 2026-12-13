@@ -19,7 +19,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   deploy:
-    if: github.ref == 'refs/heads/main'
+    # GitHub only: the forge's copy of main never deploys.
+    if: github.server_url == 'https://github.com' && github.ref == 'refs/heads/main'
     environment: websites
     runs-on: ubuntu-latest
     timeout-minutes: 15

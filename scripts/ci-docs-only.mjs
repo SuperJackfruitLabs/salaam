@@ -6,6 +6,11 @@
 //   node scripts/ci-docs-only.mjs aggregate  the `check` job: exits non-zero unless every job in
 //                                            the run ended the way the plan selected
 //
+// Pull requests run on the forge, which has no macOS runner, no Docker socket and no artifact
+// store. There the jobs that need them (package-install, execution-boundary and ci-gate) are
+// skipped and run on GitHub after the merge; package-build installs its own package instead.
+// The forge runs only pull requests. SERVER_URL picks the host; unset, it judges as GitHub.
+//
 // A pull request is docs-only when every path it changes is a root README / README.*, or sits
 // under docs/ or docs-site/. Then every application job and the evidence gate are skipped, and
 // only `sites` (which builds both sites, since its docs checks read the landing build) and
@@ -111,15 +116,24 @@ export const APP_JOBS = [
   'ci-gate',
 ];
 export const JOBS = [...APP_JOBS, 'sites', 'docs-checks'];
+/** The application jobs that run on GitHub only. */
+export const GITHUB_ONLY_JOBS = ['package-install', 'execution-boundary', 'ci-gate'];
+const GITHUB = 'https://github.com';
+
+/** The host a run is on, from its server URL. Anything but the forge's own URL judges as GitHub. */
+export function hostOf(serverUrl) {
+  return serverUrl && serverUrl !== GITHUB ? 'forge' : 'github';
+}
 
 const want = (selected) => (selected ? 'success' : 'skipped');
 
 /** What each judged job must report under a plan: the jobs' own `if`s, written out. */
-export function expectedResults(plan) {
+export function expectedResults(plan, host = 'github') {
   const expected = Object.fromEntries(APP_JOBS.map((name) => [name, want(plan.app)]));
   expected.stress = want(plan.app && plan.profile === 'full');
   expected.sites = want(plan.sites);
   expected['docs-checks'] = want(plan.docs_only);
+  if (host === 'forge') for (const name of GITHUB_ONLY_JOBS) expected[name] = 'skipped';
   return expected;
 }
 
@@ -130,9 +144,11 @@ export function expectedResults(plan) {
  * docs checks and nothing else. A missing job, a failure, a cancel, an unplanned skip or run, or
  * an unreadable plan fails it.
  */
-export function aggregate(needs, event) {
+export function aggregate(needs, event, host = 'github') {
   if (typeof needs !== 'object' || needs === null)
     return { ok: false, reason: 'the needs context is unreadable' };
+  if (host === 'forge' && event !== 'pull_request')
+    return { ok: false, reason: `the forge runs pull requests only, not ${event || 'no event'}` };
   const planJob = field(needs, 'plan');
   if (planJob === undefined) return { ok: false, reason: 'the plan job is missing' };
   const planResult = field(planJob, 'result');
@@ -158,7 +174,7 @@ export function aggregate(needs, event) {
         reason: 'a docs-only plan must select the sites and docs checks and nothing else',
       };
   }
-  for (const [name, expected] of Object.entries(expectedResults(plan))) {
+  for (const [name, expected] of Object.entries(expectedResults(plan, host))) {
     const job = field(needs, name);
     if (job === undefined) return { ok: false, reason: `the ${name} job is missing` };
     const result = field(job, 'result');
@@ -201,7 +217,7 @@ function main(command) {
     } catch {
       needs = undefined;
     }
-    const verdict = aggregate(needs, env.EVENT ?? '');
+    const verdict = aggregate(needs, env.EVENT ?? '', hostOf(env.SERVER_URL));
     process.stdout.write(`${verdict.ok ? 'pass' : 'fail'}: ${verdict.reason}\n`);
     return verdict.ok ? 0 : 1;
   }
