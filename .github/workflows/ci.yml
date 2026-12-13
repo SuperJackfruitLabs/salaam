@@ -38,7 +38,14 @@ jobs:
   # docs-site/ is docs-only (scripts/ci-docs-only.mjs): it runs `sites` and `docs-checks` and no
   # application job. Any other path, any doubt (empty diff, missing merge base, failed diff,
   # classifier error) and every other event keep the plan below unchanged.
+  #
+  # Pull requests run on the forge, which has no macOS runner, no Docker socket and no artifact
+  # store: there the matrices are Linux only, and package-install, execution-boundary and ci-gate
+  # are skipped (package-build installs its own package instead). They run on GitHub, which runs
+  # every push to main, tag, schedule and call. scripts/ci-docs-only.mjs judges each host.
   plan:
+    # On the forge, CI runs for pull requests only.
+    if: github.server_url == 'https://github.com' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -73,19 +80,31 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: node scripts/ci-docs-only.mjs plan
-      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+      # Which areas the change touches, from the clone (the forge cannot fetch paths-filter).
+      # app: any path outside landing/ and docs-site/. A push compares with the commit before
+      # it, a pull request with its merge base; when either cannot be read, everything runs.
+      - name: Changed paths
         id: filter
-        with:
-          predicate-quantifier: every
-          filters: |
-            app:
-              - '**'
-              - '!landing/**'
-              - '!docs-site/**'
-            workflows:
-              - '.github/**'
-            sites:
-              - '{landing,docs-site}/**'
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          case "$EVENT" in
+            pull_request) range="$BASE_SHA...$HEAD_SHA" ;;
+            push) range="$BEFORE..$GITHUB_SHA" ;;
+            *) range= ;;
+          esac
+          if [ -n "$range" ] && files=$(git diff --name-only "$range" 2>/dev/null) && [ -n "$files" ]; then
+            has() { printf '%s\n' "$files" | grep -qE "$1" && echo true || echo false; }
+            app=$(printf '%s\n' "$files" | grep -qvE '^(landing|docs-site)/' && echo true || echo false)
+            workflows=$(has '^\.github/'); sites=$(has '^(landing|docs-site)/')
+          else
+            app=true; workflows=true; sites=true
+          fi
+          { echo "app=$app"; echo "workflows=$workflows"; echo "sites=$sites"; } >> "$GITHUB_OUTPUT"
+          echo "app=$app workflows=$workflows sites=$sites"
       - id: changes
         env:
           EVENT: ${{ github.event_name }}
@@ -129,7 +148,12 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run release:check
       - run: npm run release:pack
+      # The forge cannot hand the package to package-install, so it is installed here.
+      - name: Install the package (forge)
+        if: github.server_url != 'https://github.com'
+        run: node scripts/package-smoke.mjs > .state/package-install.json
       - id: package
+        if: github.server_url == 'https://github.com'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: salaam-cli-${{ github.run_attempt }}
@@ -139,6 +163,8 @@ jobs:
   package-install:
     name: Install release package (${{ matrix.os }})
     needs: package-build
+    # GitHub only: it needs macOS and package-build's artifact.
+    if: github.server_url == 'https://github.com'
     strategy:
       fail-fast: false
       matrix:
@@ -182,7 +208,8 @@ jobs:
       - run: npm --prefix landing ci --ignore-scripts
       - run: npm --prefix docs-site ci --ignore-scripts
       - run: npm run sites:build
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - if: github.server_url == 'https://github.com'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: public-sites
           path: |
@@ -212,6 +239,8 @@ jobs:
       - run: npx vitest run test/unit/docs-reference.test.ts
   execution-boundary:
     needs: package-build
+    # GitHub only: it needs the Docker socket and package-build's artifact.
+    if: github.server_url == 'https://github.com'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -295,7 +324,7 @@ jobs:
           SALAAM_A2A_HERMES_PYTHON: ${{ github.workspace }}/.state/a2a-peer-runtimes/hermes-venv/bin/python
         run: npx vitest run --config vitest.real.config.ts test/acceptance/a2a-interop.test.ts
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        if: always() && github.server_url == 'https://github.com'
         with:
           name: a2a-peer-interop-linux
           path: .state/evidence/m17/
@@ -310,7 +339,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Linux only on the forge, which has no macOS runner; macOS runs on GitHub after merge.
+        os: ${{ fromJSON(github.server_url == 'https://github.com' && '["ubuntu-latest","macos-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -326,21 +356,35 @@ jobs:
       - name: treaty.json and the vendored copies match the pinned treaty release
         if: runner.os == 'Linux'
         run: ./scripts/treaty.sh verify
-      # Item 10: the local command sandbox proof runs for real on Linux, never skipped.
-      - if: runner.os == 'Linux'
+      # Item 10: the local command sandbox proof runs for real on Linux, never skipped. On GitHub,
+      # that is: the forge's job containers cannot create the namespaces bubblewrap needs, so there
+      # the sandbox proofs run in GitHub's main run after the merge, like execution-boundary.
+      - if: runner.os == 'Linux' && github.server_url == 'https://github.com'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-      - run: npm run test:acceptance -- --profile "$ACCEPTANCE_PROFILE"
+      # The forge runs jobs as root, and Salaam refuses root where it matters (the harness daemon's
+      # owner, the executables it launches). The tests run as an ordinary user there, as on GitHub.
+      - name: An ordinary user for the tests (forge)
+        if: github.server_url != 'https://github.com'
+        run: |
+          useradd --create-home ci
+          chown -R ci "$GITHUB_WORKSPACE"
+      - run: |
+          as=
+          if [ "$GITHUB_SERVER_URL" != https://github.com ]; then
+            as="sudo --preserve-env -u ci env PATH=$PATH HOME=/home/ci"
+          fi
+          $as npm run test:acceptance -- --profile "$ACCEPTANCE_PROFILE"
         env:
-          SALAAM_REQUIRE_BWRAP: ${{ runner.os == 'Linux' && '1' || '' }}
+          SALAAM_REQUIRE_BWRAP: ${{ runner.os == 'Linux' && github.server_url == 'https://github.com' && '1' || '' }}
           ACCEPTANCE_PROFILE: ${{ needs.plan.outputs.profile == 'full' && 'baseline' || 'quick' }}
       - run: npm run setup:cli
       - run: salaam --help
       - run: sal --version
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        if: always() && github.server_url == 'https://github.com'
         with:
           name: acceptance-base-${{ matrix.os }}-${{ github.run_attempt }}
           path: |
@@ -365,6 +409,7 @@ jobs:
       - run: npm run build
       # The host setup from docs/security.md, applied to the runner user.
       - run: |
+          command -v setfacl >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq acl; }
           sudo useradd --system --no-create-home --shell /usr/sbin/nologin salaam-tools
           sudo groupadd salaam-work
           sudo usermod -aG salaam-work salaam-tools
@@ -421,7 +466,8 @@ jobs:
       ]
     # Skipped only when the plan passed and found nothing but the sites changed; a failed plan still
     # reaches the gate, which then fails.
-    if: always() && !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.app == 'true')
+    # GitHub only: it reads the other jobs' artifacts.
+    if: github.server_url == 'https://github.com' && always() && !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.app == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -519,7 +565,7 @@ jobs:
         stress,
         ci-gate,
       ]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.server_url == 'https://github.com' || github.event_name == 'pull_request') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -531,4 +577,82 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           NEEDS: ${{ toJSON(needs) }}
+          SERVER_URL: ${{ github.server_url }}
         run: node scripts/ci-docs-only.mjs aggregate
+  claude-triage:
+    # Shared kit fragment (claude-ci), Forgejo Actions: the last job of the product's CI
+    # workflow, because Forgejo has no workflow_run event. Paste it under `jobs:` and list every
+    # other job of the workflow in `needs:`; the rest must stay identical to the master.
+    # When a pull request's run fails, Claude reads the failed jobs' log tails and posts or
+    # updates one comment: likely flaky or likely real, the most likely cause, three lines.
+    # Read-only and a no-op until the repository has a CLAUDE_CI_API_KEY secret. It checks out
+    # nothing: the script comes from the base branch and the logs through the API. Forks get
+    # no secrets and skip. On a GitHub mirror of the product it does nothing.
+    needs:
+      [
+        plan,
+        package-build,
+        package-install,
+        sites,
+        docs-checks,
+        execution-boundary,
+        a2a-peer-interop,
+        service,
+        tool-user,
+        stress,
+        ci-gate,
+        check,
+      ]
+    if: failure() && github.event_name == 'pull_request' && github.server_url != 'https://github.com'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Is a key set
+        id: gate
+        env:
+          KEY: ${{ secrets.CLAUDE_CI_API_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::notice::skipped: no CLAUDE_CI_API_KEY"
+            echo "on=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "on=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Fetch the triage script from the base branch
+        id: kit
+        if: steps.gate.outputs.on == 'true'
+        continue-on-error: true
+        env:
+          TOKEN: ${{ github.token }}
+          API: ${{ github.server_url }}/api/v1
+          REPO: ${{ github.repository }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          code=$(curl -sS -o "$RUNNER_TEMP/claude-ci.mjs" -w '%{http_code}' \
+            -H "Authorization: token $TOKEN" \
+            "$API/repos/$REPO/raw/.github/claude/claude-ci.mjs?ref=$BASE" || true)
+          if [ "$code" = 200 ]; then
+            echo "on=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::skipped: the base branch has no .github/claude/claude-ci.mjs (HTTP $code)"
+            echo "on=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Triage
+        if: steps.kit.outputs.on == 'true'
+        continue-on-error: true
+        timeout-minutes: 8
+        env:
+          CLAUDE_CI_API_KEY: ${{ secrets.CLAUDE_CI_API_KEY }}
+          CLAUDE_CI_MODEL: ${{ vars.CLAUDE_CI_MODEL }}
+          CLAUDE_CI_BASE_URL: ${{ vars.CLAUDE_CI_BASE_URL }}
+          CI_HOST: forgejo
+          CI_API_URL: ${{ github.server_url }}/api/v1
+          CI_TOKEN: ${{ github.token }}
+          CI_REPO: ${{ github.repository }}
+          CI_PR: ${{ github.event.pull_request.number }}
+          CI_RUN_ID: ${{ github.run_id }}
+        run: node "$RUNNER_TEMP/claude-ci.mjs" triage
