@@ -16,7 +16,8 @@ By default (`workspace-write`), a command:
   apps and processes.
 
 It runs as you, with a minimal environment: your API keys are not passed in. A command
-in the foreground may run for two minutes and keeps 64 KiB of output. Servers and
+in the foreground runs for 30 seconds unless the agent asks for longer, up to two minutes,
+and keeps 64 KiB of output. Servers and
 watchers go in the background; `/jobs` lists them.
 
 ## Levels
