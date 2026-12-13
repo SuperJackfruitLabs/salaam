@@ -380,6 +380,10 @@ jobs:
         env:
           SALAAM_REQUIRE_BWRAP: ${{ runner.os == 'Linux' && github.server_url == 'https://github.com' && '1' || '' }}
           ACCEPTANCE_PROFILE: ${{ needs.plan.outputs.profile == 'full' && 'baseline' || 'quick' }}
+      # The forge keeps no artifacts: a failed acceptance run names its failing tests here instead.
+      - name: Failing tests (forge)
+        if: failure() && github.server_url != 'https://github.com'
+        run: node scripts/ci-failing-tests.mjs
       - run: npm run setup:cli
       - run: salaam --help
       - run: sal --version
