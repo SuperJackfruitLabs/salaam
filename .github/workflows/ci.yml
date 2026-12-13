@@ -371,6 +371,9 @@ jobs:
         run: |
           useradd --create-home ci
           chown -R ci "$GITHUB_WORKSPACE"
+          # setup-node leaves its node owned by the archive's uid (1001), and Salaam launches an
+          # executable only when root or the running user owns it. Root owns it here.
+          chown -R root:root "$(dirname "$(dirname "$(readlink -f "$(command -v node)")")")"
       - run: |
           as=
           if [ "$GITHUB_SERVER_URL" != https://github.com ]; then
